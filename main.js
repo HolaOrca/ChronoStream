@@ -28,6 +28,7 @@ const DEFAULT_SETTINGS = {
   journalFolder: "Journals",
   categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
   viewMode: "month", // "year" | "month" | "week"
+  mobileLayout: "split", // "split" (top calendar + bottom agenda cards) | "grid" (7-col bars)
   startOnSunday: false,
   showCompleted: true,
   showAbandoned: true,
@@ -60,6 +61,7 @@ const STRINGS = {
     quickAddCmd: "Quick add calendar task",
     syncJournalCmd: "Sync today's monthly journal",
     today: "Today",
+    todayShort: "T",
     tomorrow: "Tomorrow",
     nextDay: "+1 day",
     nextWeek: "+7 days",
@@ -84,6 +86,12 @@ const STRINGS = {
     menuShowCompleted: "Show completed",
     menuShowAbandoned: "Show abandoned",
     menuShowLunar: "Show lunar calendar day",
+    menuMobileLayout: "Mobile layout",
+    mobileSplitLbl: "Split list",
+    mobileGridLbl: "Full grid",
+    mobileEmptyDay: "No tasks scheduled for this day",
+    mobileAddDay: "+ Add",
+    mobileSwipeHint: "Swipe left/right to switch",
     menuWeekStart: "Week starts on",
     weekSun: "Sunday",
     weekMon: "Monday",
@@ -255,6 +263,7 @@ const STRINGS = {
     quickAddCmd: "快速新建日历任务",
     syncJournalCmd: "同步今日月度日记",
     today: "今天",
+    todayShort: "今",
     tomorrow: "明天",
     nextDay: "顺延",
     nextWeek: "下周",
@@ -279,6 +288,12 @@ const STRINGS = {
     menuShowCompleted: "显示已完成事项",
     menuShowAbandoned: "显示已放弃事项",
     menuShowLunar: "格内显示纯农历（无节气）",
+    menuMobileLayout: "手机端布局",
+    mobileSplitLbl: "上下分屏",
+    mobileGridLbl: "全条月格",
+    mobileEmptyDay: "当天暂无日程安排",
+    mobileAddDay: "+ 添加",
+    mobileSwipeHint: "左右滑动可切换月份",
     menuWeekStart: "周起始日",
     weekSun: "周日",
     weekMon: "周一",
@@ -1187,6 +1202,7 @@ class ChronoStreamView extends ItemView {
     super(leaf);
     this.plugin = plugin;
     this.anchorIso = todayIso();
+    this.selectedMobileDate = todayIso();
     this.streamCenterIso = todayIso();
     this.scrollTargetIso = `${todayIso().slice(0, 7)}-01`;
     this._keepWeekAnchor = null;
@@ -1198,6 +1214,8 @@ class ChronoStreamView extends ItemView {
     this._dialogPortalEl = null;
     this.statsModalOpen = false;
     this.moreMenuOpen = false;
+    this.mobileSearchOpen = false;
+    this._lastMobileState = null;
     this.monthPickerOpen = false;
     this.monthPickerYear = Number(this.anchorIso.slice(0, 4));
     this.searchQuery = "";
@@ -1216,6 +1234,13 @@ class ChronoStreamView extends ItemView {
 
   getDoc() { return this.containerEl?.ownerDocument || document; }
   getWin() { return this.containerEl?.ownerDocument?.defaultView || window; }
+
+  isMobileLayout() {
+    const w = this.containerEl?.clientWidth || this.getWin()?.innerWidth || 1024;
+    const bodyCls = this.getDoc()?.body?.classList;
+    if (bodyCls?.contains("is-phone")) return true;
+    return w > 0 && w <= 680;
+  }
 
   fmtYearMonth(y, m) {
     return this.plugin.getLang() === "zh" ? `${y}年${m}月` : `${this.plugin.t().monthNames[m - 1]} ${y}`;
@@ -1275,6 +1300,12 @@ class ChronoStreamView extends ItemView {
     });
 
     this.registerDomEvent(win, "blur", () => this.closeContextMenu());
+    this.registerDomEvent(win, "resize", () => {
+      const nowMob = this.isMobileLayout();
+      if (this._lastMobileState !== null && nowMob !== this._lastMobileState) {
+        this.scheduleRender(120);
+      }
+    });
 
     this.scheduleRender(0);
   }
@@ -1295,6 +1326,7 @@ class ChronoStreamView extends ItemView {
 
   navigate(step) {
     const mode = this.plugin.settings.viewMode;
+    const isMobSplit = this.isMobileLayout() && this.plugin.settings.mobileLayout !== "grid";
     const d = parseIso(this.anchorIso);
     this.monthPickerOpen = false;
     if (mode === "year") {
@@ -1304,10 +1336,18 @@ class ChronoStreamView extends ItemView {
     }
     if (mode === "week") {
       this.anchorIso = addDays(this.anchorIso, step * 7);
+      if (isMobSplit) this.selectedMobileDate = addDays(this.selectedMobileDate, step * 7);
       this.render();
       return;
     }
-    this.jumpToMonthDate(fmtIso(new Date(d.getFullYear(), d.getMonth() + step, 1)), true);
+    const nextFirst = fmtIso(new Date(d.getFullYear(), d.getMonth() + step, 1));
+    if (isMobSplit) {
+      this.anchorIso = nextFirst;
+      this.selectedMobileDate = nextFirst.slice(0, 7) === todayIso().slice(0, 7) ? todayIso() : nextFirst;
+      this.render();
+      return;
+    }
+    this.jumpToMonthDate(nextFirst, true);
   }
 
   jumpToMonthDate(targetIso, smooth = true) {
@@ -1534,6 +1574,7 @@ class ChronoStreamView extends ItemView {
     const oldScroll = container.querySelector(".cs-grid-scroll");
     const prevYearScroll = container.querySelector(".cs-year-scroll")?.scrollTop || 0;
     const prevBlScroll = container.querySelector(".cs-bl-list")?.scrollTop || 0;
+    const prevMobAgendaScroll = container.querySelector(".cs-mob-agenda-list")?.scrollTop || 0;
     if (oldScroll && !this.scrollTargetIso && !this._keepWeekAnchor) {
       const topY = oldScroll.scrollTop;
       for (const el of oldScroll.querySelectorAll(".cs-week")) {
@@ -1547,7 +1588,10 @@ class ChronoStreamView extends ItemView {
     container.empty();
     const s = this.plugin.settings;
     const t = this.plugin.t();
-    const root = container.createDiv({ cls: "cs-root", attr: { tabindex: "0" } });
+    const isMob = this.isMobileLayout();
+    this._lastMobileState = isMob;
+    const isMobSplit = isMob && s.viewMode !== "year" && s.mobileLayout !== "grid";
+    const root = container.createDiv({ cls: `cs-root${isMob ? " is-mobile" : ""}`, attr: { tabindex: "0" } });
 
     // Keyboard shortcuts
     root.onkeydown = async (e) => {
@@ -1594,6 +1638,23 @@ class ChronoStreamView extends ItemView {
       const yr = this.anchorIso.slice(0, 4);
       rangeStart = `${yr}-01-01`;
       rangeEnd = `${yr}-12-31`;
+    } else if (isMobSplit) {
+      if (s.viewMode === "week") {
+        const ws = getWeekStartIso(this.selectedMobileDate || this.anchorIso, s.startOnSunday);
+        weeks = [Array.from({ length: 7 }, (_, i) => addDays(ws, i))];
+      } else {
+        const [my, mm] = this.anchorIso.split("-").map(Number);
+        const firstIso = `${my}-${pad2(mm)}-01`;
+        const gridStart = getWeekStartIso(firstIso, s.startOnSunday);
+        weeks = [];
+        for (let w = 0; w < 6; w++) {
+          const row = Array.from({ length: 7 }, (_, d) => addDays(gridStart, w * 7 + d));
+          if (w === 5 && Number(row[0].slice(5, 7)) !== mm) break;
+          weeks.push(row);
+        }
+      }
+      rangeStart = weeks[0][0];
+      rangeEnd = weeks[weeks.length - 1][6];
     } else {
       weeks = buildCalendarWeeks(this.anchorIso, s.viewMode, s.startOnSunday, this.streamCenterIso);
       rangeStart = weeks[0][0];
@@ -1610,7 +1671,8 @@ class ChronoStreamView extends ItemView {
       return true;
     });
 
-    this.renderHeader(root, weeks);
+    if (isMob) this.renderMobileHeader(root, weeks);
+    else this.renderHeader(root, weeks);
 
     // Upcoming birthday banner
     const upcomingBdays = this.collectUpcomingBirthdays(Number(s.birthdayReminderDays || 0));
@@ -1649,6 +1711,9 @@ class ChronoStreamView extends ItemView {
     if (s.viewMode === "year") {
       this._keepWeekAnchor = null;
       this.renderYearView(main, holidays, events, prevYearScroll);
+    } else if (isMobSplit) {
+      this._keepWeekAnchor = null;
+      this.renderMobileSplitView(main, weeks, holidays, events, prevMobAgendaScroll);
     } else {
       const wdRow = main.createDiv({ cls: "cs-weekdays" });
       const wdLabels = s.startOnSunday ? t.weekdaysSun : t.weekdaysMon;
@@ -1918,6 +1983,396 @@ class ChronoStreamView extends ItemView {
         this.plugin.startPomodoro(null, t.menuFreeFocus, s.pomodoroMinutes || 25);
       });
     }
+  }
+
+  /* ========================== Mobile-First Compact Header & Split Agenda View ========================== */
+
+  renderMobileHeader(root, weeks) {
+    const s = this.plugin.settings;
+    const t = this.plugin.t();
+    const cats = this.plugin.getResolvedCategories();
+
+    const header = root.createDiv({ cls: "cs-mob-header" });
+    const topRow = header.createDiv({ cls: "cs-mob-bar" });
+
+    // Left: Month/Year nav cluster
+    const navCluster = topRow.createDiv({ cls: "cs-nav-cluster" });
+    navCluster.createEl("button", { cls: "cs-nav-arrow", text: "‹" }).onclick = () => this.navigate(-1);
+
+    const [y, m] = this.anchorIso.split("-").map(Number);
+    let titleText = this.fmtYearMonth(y, m);
+    if (s.viewMode === "year") titleText = this.plugin.getLang() === "zh" ? `${y}年` : String(y);
+    else if (s.viewMode === "week" && weeks) {
+      titleText = `${this.fmtShortDate(weeks[0][0])} – ${this.fmtShortDate(weeks[0][6])}`;
+    }
+
+    const titleBtn = navCluster.createEl("button", { cls: "cs-title-btn" });
+    this._titleTextEl = titleBtn.createSpan({ text: titleText });
+    titleBtn.createSpan({ cls: "cs-title-caret", text: "▾" });
+    titleBtn.onclick = (e) => {
+      e.stopPropagation();
+      this.monthPickerYear = Number(this.anchorIso.slice(0, 4));
+      this.monthPickerOpen = !this.monthPickerOpen;
+      this.render();
+    };
+    navCluster.createEl("button", { cls: "cs-nav-arrow", text: "›" }).onclick = () => this.navigate(1);
+
+    if (this.monthPickerOpen) {
+      const pop = navCluster.createDiv({ cls: "cs-month-picker" });
+      const yRow = pop.createDiv({ cls: "cs-mp-year-row" });
+      yRow.createEl("button", { cls: "cs-nav-arrow", text: "‹" }).onclick = () => { this.monthPickerYear--; this.render(); };
+      yRow.createSpan({ cls: "cs-mp-year-lbl", text: this.plugin.getLang() === "zh" ? `${this.monthPickerYear}年` : String(this.monthPickerYear) });
+      yRow.createEl("button", { cls: "cs-nav-arrow", text: "›" }).onclick = () => { this.monthPickerYear++; this.render(); };
+      const mpGrid = pop.createDiv({ cls: "cs-mp-grid" });
+      const curYm = this.anchorIso.slice(0, 7);
+      const todayYm = todayIso().slice(0, 7);
+      for (let mo = 1; mo <= 12; mo++) {
+        const targetYm = `${this.monthPickerYear}-${pad2(mo)}`;
+        const cell = mpGrid.createEl("button", {
+          cls: `cs-mp-cell${targetYm === curYm ? " is-current" : ""}${targetYm === todayYm ? " is-today-month" : ""}`,
+          text: t.monthNames[mo - 1],
+        });
+        cell.onclick = async () => {
+          this.monthPickerOpen = false;
+          if (s.viewMode === "year") { s.viewMode = "month"; await this.plugin.saveSettings(); }
+          const pick = targetYm === todayYm ? todayIso() : `${targetYm}-01`;
+          this.anchorIso = pick;
+          this.selectedMobileDate = pick;
+          this.streamCenterIso = pick;
+          this.scrollTargetIso = pick;
+          this.render();
+        };
+      }
+    }
+
+    // Right: Compact touch-friendly icon actions
+    const right = topRow.createDiv({ cls: "cs-mob-actions" });
+
+    const todayBtn = right.createEl("button", { cls: "cs-mob-act-btn", text: t.todayShort, attr: { title: t.today } });
+    todayBtn.onclick = () => {
+      const td = todayIso();
+      this.anchorIso = td;
+      this.selectedMobileDate = td;
+      if (s.viewMode === "month" && s.mobileLayout === "grid") this.jumpToMonthDate(td, true);
+      else this.render();
+    };
+
+    const searchBtn = right.createEl("button", {
+      cls: `cs-mob-act-btn${this.mobileSearchOpen || this.searchQuery ? " is-active" : ""}`,
+      text: "⌕",
+    });
+    searchBtn.onclick = () => {
+      this.mobileSearchOpen = !this.mobileSearchOpen;
+      if (!this.mobileSearchOpen) this.searchQuery = "";
+      this.render();
+      if (this.mobileSearchOpen) setTimeout(() => this.containerEl.querySelector(".cs-mob-search-in")?.focus(), 20);
+    };
+
+    const addBtn = right.createEl("button", { cls: "cs-mob-act-btn is-primary", text: "＋", attr: { title: t.addTip } });
+    addBtn.onclick = async () => {
+      const target = this.selectedMobileDate || todayIso();
+      if (s.viewMode === "year") { s.viewMode = "month"; await this.plugin.saveSettings(); }
+      this.openQuickAdd(target, target);
+    };
+
+    const moreWrap = right.createDiv({ cls: "cs-more-wrap" });
+    const moreBtn = moreWrap.createEl("button", { cls: "cs-mob-act-btn", text: "⋯" });
+    moreBtn.onclick = (e) => {
+      e.stopPropagation();
+      this.moreMenuOpen = !this.moreMenuOpen;
+      this.render();
+    };
+
+    if (this.moreMenuOpen) {
+      const dd = moreWrap.createDiv({ cls: "cs-dropdown" });
+      const addItem = (label, rightTxt, onClick) => {
+        const b = dd.createEl("button", { cls: "cs-dd-item" });
+        b.createSpan({ text: label });
+        if (rightTxt) b.createSpan({ cls: "cs-dd-badge", text: rightTxt });
+        b.onclick = async () => { this.moreMenuOpen = false; await onClick(); };
+      };
+
+      // Mobile view mode & split/grid switcher
+      const modeLabel = s.viewMode === "year" ? t.viewYear : s.viewMode === "week" ? t.viewWeek : t.viewMonth;
+      addItem(`${t.viewMonth} / ${t.viewWeek} / ${t.viewYear}`, modeLabel, async () => {
+        s.viewMode = s.viewMode === "month" ? "week" : s.viewMode === "week" ? "year" : "month";
+        await this.plugin.saveSettings();
+        this.render();
+      });
+      addItem(
+        t.menuMobileLayout,
+        s.mobileLayout === "grid" ? t.mobileGridLbl : t.mobileSplitLbl,
+        async () => {
+          s.mobileLayout = s.mobileLayout === "grid" ? "split" : "grid";
+          await this.plugin.saveSettings();
+          if (s.mobileLayout === "grid") { this.streamCenterIso = this.anchorIso; this.scrollTargetIso = `${this.anchorIso.slice(0, 7)}-01`; }
+          this.render();
+        }
+      );
+      addItem(t.backlogBtn, s.showBacklog ? "✓" : "", async () => {
+        s.showBacklog = !s.showBacklog; await this.plugin.saveSettings(); this.render();
+      });
+      dd.createDiv({ cls: "cs-dd-sep" });
+      addItem(t.menuShowCompleted, s.showCompleted ? "✓" : "", async () => {
+        s.showCompleted = !s.showCompleted; await this.plugin.saveSettings(); this.render();
+      });
+      addItem(t.menuShowAbandoned, s.showAbandoned ? "✓" : "", async () => {
+        s.showAbandoned = !s.showAbandoned; await this.plugin.saveSettings(); this.render();
+      });
+      addItem(t.menuShowLunar, this.plugin.isLunarShown() ? "✓" : "", async () => {
+        s.showLunarDay = !this.plugin.isLunarShown(); await this.plugin.saveSettings(); this.render();
+      });
+      addItem(t.menuWeekStart, s.startOnSunday ? t.weekSun : t.weekMon, async () => {
+        s.startOnSunday = !s.startOnSunday; await this.plugin.saveSettings(); this.render();
+      });
+      dd.createDiv({ cls: "cs-dd-sep" });
+      addItem(`📊 ${t.menuMonthlyStats}`, "", async () => { this.statsModalOpen = true; this.render(); });
+      if (s.enableMonthlyJournal) {
+        addItem(`📖 ${t.menuOpenJournal}`, "", async () => { await this.openMonthlyJournal(this.anchorIso.slice(0, 7)); });
+      }
+      addItem(`🍅 ${t.menuFreeFocus} (${s.pomodoroMinutes || 25}m)`, "", async () => {
+        this.plugin.startPomodoro(null, t.menuFreeFocus, s.pomodoroMinutes || 25);
+      });
+    }
+
+    // Running Pomodoro bar (compact full-width strip on mobile)
+    const pomo = this.plugin.pomo;
+    if (pomo) {
+      const pEl = header.createDiv({ cls: "cs-pomo-pill cs-mob-pomo" });
+      const mins = Math.floor(pomo.remainingSec / 60);
+      const secs = pomo.remainingSec % 60;
+      pEl.createSpan({ text: `🍅 ${pad2(mins)}:${pad2(secs)} ${pomo.title.slice(0, 12)}` });
+      const ctrls = pEl.createDiv({ cls: "cs-mob-pomo-ctrls" });
+      ctrls.createEl("button", { cls: "cs-pomo-mini-btn", text: pomo.paused ? "▶" : "⏸" }).onclick = () => this.plugin.togglePausePomodoro();
+      ctrls.createEl("button", { cls: "cs-pomo-mini-btn", text: "✓" }).onclick = () => this.plugin.finishPomodoro(true);
+      ctrls.createEl("button", { cls: "cs-pomo-mini-btn", text: "✕" }).onclick = () => this.plugin.cancelPomodoro();
+    }
+
+    // Optional slide-down search bar
+    if (this.mobileSearchOpen || this.searchQuery) {
+      const sBar = header.createDiv({ cls: "cs-mob-search-bar" });
+      const sIn = sBar.createEl("input", {
+        cls: "cs-mob-search-in",
+        attr: { type: "text", placeholder: t.searchPlaceholder, value: this.searchQuery },
+      });
+      sIn.oninput = () => {
+        this.searchQuery = sIn.value;
+        clearTimeout(this._searchTimer);
+        this._searchTimer = setTimeout(() => {
+          const pos = sIn.selectionStart;
+          this.render();
+          const ni = this.containerEl.querySelector(".cs-mob-search-in");
+          if (ni) { ni.focus(); ni.setSelectionRange(pos, pos); }
+        }, 160);
+      };
+      sBar.createEl("button", { cls: "cs-icon-btn", text: "✕" }).onclick = () => {
+        this.searchQuery = ""; this.mobileSearchOpen = false; this.render();
+      };
+    }
+
+    // Horizontal single-line swipeable category chip rail
+    const rail = header.createDiv({ cls: "cs-mob-cat-rail" });
+    const allChip = rail.createEl("button", { cls: `cs-chip${s.activeFilter === "all" ? " is-active" : ""}`, text: t.all });
+    allChip.onclick = async () => { s.activeFilter = "all"; await this.plugin.saveSettings(); this.render(); };
+    for (const c of cats) {
+      const chip = rail.createEl("button", { cls: `cs-chip${s.activeFilter === c.key ? " is-active" : ""}` });
+      chip.createSpan({ cls: "cs-dot" }).style.background = c.color;
+      chip.createSpan({ text: c.label });
+      chip.onclick = async () => {
+        s.activeFilter = s.activeFilter === c.key ? "all" : c.key;
+        await this.plugin.saveSettings();
+        this.render();
+      };
+    }
+  }
+
+  renderMobileSplitView(mainEl, weeks, holidays, events, prevAgendaScroll) {
+    const s = this.plugin.settings;
+    const t = this.plugin.t();
+    const today = todayIso();
+    const showLunar = this.plugin.isLunarShown();
+    const anchorYm = this.anchorIso.slice(0, 7);
+
+    // Ensure selectedMobileDate stays valid
+    if (!this.selectedMobileDate) this.selectedMobileDate = today;
+
+    // Build day -> events lookup across the visible weeks
+    const dayEvMap = new Map();
+    const wStartAll = weeks[0][0];
+    const wEndAll = weeks[weeks.length - 1][6];
+    for (const ev of events) {
+      let cur = ev.start < wStartAll ? wStartAll : ev.start;
+      const lim = ev.endIncl > wEndAll ? wEndAll : ev.endIncl;
+      while (cur <= lim) {
+        let arr = dayEvMap.get(cur);
+        if (!arr) { arr = []; dayEvMap.set(cur, arr); }
+        arr.push(ev);
+        cur = addDays(cur, 1);
+      }
+    }
+
+    // 1. Top compact calendar grid (or 1-row week strip) with touch swipe
+    const calBox = mainEl.createDiv({ cls: "cs-mob-cal" });
+    let touchStartX = 0, touchStartY = 0;
+    calBox.ontouchstart = (e) => {
+      if (e.touches && e.touches.length === 1) {
+        touchStartX = e.touches[0].clientX;
+        touchStartY = e.touches[0].clientY;
+      }
+    };
+    calBox.ontouchend = (e) => {
+      if (!e.changedTouches || e.changedTouches.length !== 1) return;
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = e.changedTouches[0].clientY - touchStartY;
+      if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        this.navigate(dx < 0 ? 1 : -1);
+      }
+    };
+
+    const wdRow = calBox.createDiv({ cls: "cs-mob-wds" });
+    const wdLabels = s.startOnSunday ? t.miniWdSun : t.miniWdMon;
+    wdLabels.forEach((lbl, idx) => {
+      const isWknd = s.startOnSunday ? (idx === 0 || idx === 6) : (idx === 5 || idx === 6);
+      wdRow.createSpan({ cls: isWknd ? "is-weekend" : "", text: lbl });
+    });
+
+    const daysGrid = calBox.createDiv({ cls: "cs-mob-days" });
+    for (const weekDays of weeks) {
+      for (let idx = 0; idx < 7; idx++) {
+        const iso = weekDays[idx];
+        const isOther = s.viewMode === "month" && !iso.startsWith(anchorYm);
+        const isToday = iso === today;
+        const isSelected = iso === this.selectedMobileDate;
+        const isWknd = s.startOnSunday ? (idx === 0 || idx === 6) : (idx === 5 || idx === 6);
+        const hol = holidays.get(iso);
+        const dayEvs = dayEvMap.get(iso) || [];
+
+        const cell = daysGrid.createEl("button", {
+          cls: [
+            "cs-mob-day",
+            isOther ? "is-other" : "",
+            isWknd ? "is-weekend" : "",
+            isToday ? "is-today" : "",
+            isSelected ? "is-selected" : "",
+          ].filter(Boolean).join(" "),
+        });
+
+        cell.createSpan({ cls: "cs-mob-day-num", text: String(Number(iso.slice(8))) });
+
+        // Compact sub-label: holiday short tag OR lunar day
+        if (hol) {
+          cell.createSpan({
+            cls: `cs-mob-day-sub ${hol.isRest ? "is-rest" : "is-work"}`,
+            text: hol.text.slice(0, 2),
+          });
+        } else if (showLunar) {
+          const lun = solarToLunar(iso);
+          if (lun) cell.createSpan({ cls: "cs-mob-day-sub", text: lun.shortDay });
+        }
+
+        // Up to 4 crisp colored event dots
+        const dots = cell.createDiv({ cls: "cs-mob-dots" });
+        const sortedDots = [...dayEvs]
+          .filter((e) => !e.abandoned)
+          .sort((a, b) => (a.done ? 1 : 0) - (b.done ? 1 : 0))
+          .slice(0, 4);
+        for (const ev of sortedDots) {
+          const dEl = dots.createSpan({ cls: `cs-mob-dot${ev.done ? " is-done" : ""}` });
+          if (!ev.done) dEl.style.background = ev.cat.color;
+        }
+
+        cell.onclick = () => {
+          this.selectedMobileDate = iso;
+          if (isOther) this.anchorIso = `${iso.slice(0, 7)}-01`;
+          this.render();
+        };
+      }
+    }
+
+    // 2. Bottom Spacious Full-Width Agenda Cards for selectedMobileDate
+    const selIso = this.selectedMobileDate;
+    const selHol = holidays.get(selIso);
+    const selLunar = showLunar ? solarToLunar(selIso) : null;
+    const selWd = t.weekdaysSun[parseIso(selIso).getDay()];
+    const rawDayEvs = (dayEvMap.get(selIso) || []).slice();
+    const stateRank = (ev) => (ev.abandoned ? 2 : ev.done ? 1 : 0);
+    rawDayEvs.sort((a, b) => {
+      if (stateRank(a) !== stateRank(b)) return stateRank(a) - stateRank(b);
+      if ((b.priority || 0) !== (a.priority || 0)) return (b.priority || 0) - (a.priority || 0);
+      if (a.startTime !== b.startTime) return (a.startTime || "99:99").localeCompare(b.startTime || "99:99");
+      return a.title.localeCompare(b.title);
+    });
+
+    const agenda = mainEl.createDiv({ cls: "cs-mob-agenda" });
+    const agHead = agenda.createDiv({ cls: "cs-mob-agenda-hd" });
+    const agTitle = agHead.createDiv({ cls: "cs-mob-agenda-title" });
+    agTitle.createSpan({ cls: "cs-mob-agenda-date", text: `${this.fmtShortDate(selIso)} ${selWd}` });
+    if (selLunar) agTitle.createSpan({ cls: "cs-mob-agenda-sub", text: selLunar.label });
+    if (selHol) agTitle.createSpan({ cls: `cs-holiday ${selHol.isRest ? "is-rest" : "is-work"}`, text: selHol.text });
+    agTitle.createSpan({ cls: "cs-mob-agenda-cnt", text: t.statsItems(rawDayEvs.length) });
+
+    agHead.createEl("button", { cls: "cs-btn is-primary", text: t.mobileAddDay }).onclick = () => {
+      this.openQuickAdd(selIso, selIso);
+    };
+
+    const list = agenda.createDiv({ cls: "cs-mob-agenda-list" });
+    if (rawDayEvs.length === 0) {
+      const emptyBox = list.createDiv({ cls: "cs-mob-empty" });
+      emptyBox.createDiv({ text: t.mobileEmptyDay });
+      emptyBox.createEl("button", { cls: "cs-btn", text: t.addBtn }).onclick = () => this.openQuickAdd(selIso, selIso);
+    } else {
+      for (const ev of rawDayEvs) {
+        const card = list.createDiv({
+          cls: [
+            "cs-mob-card",
+            ev.done ? "is-done" : "",
+            ev.abandoned ? "is-abandoned" : "",
+          ].filter(Boolean).join(" "),
+        });
+
+        const stripe = card.createDiv({ cls: "cs-mob-card-stripe" });
+        stripe.style.background = ev.done || ev.abandoned ? "var(--cs-text-faint)" : ev.cat.color;
+
+        if (ev.abandoned) {
+          card.createSpan({ cls: "cs-mob-card-ico", text: "⊘" });
+        } else if (ev.cat.isBirthday) {
+          card.createSpan({ cls: "cs-mob-card-ico", text: "🎂" });
+        } else if (ev.isTask) {
+          const chkBtn = card.createEl("button", { cls: `cs-mob-check${ev.done ? " is-done" : ""}` });
+          if (ev.done) chkBtn.setText("✓");
+          chkBtn.onclick = async (e) => { e.stopPropagation(); await this.toggleEventComplete(ev); };
+        }
+
+        const mid = card.createDiv({ cls: "cs-mob-card-mid" });
+        mid.createDiv({ cls: "cs-mob-card-title", text: ev.title });
+
+        const meta = mid.createDiv({ cls: "cs-mob-card-meta" });
+        const catTag = meta.createSpan({ cls: "cs-mob-meta-pill" });
+        catTag.createSpan({ cls: "cs-dot" }).style.background = ev.cat.color;
+        catTag.createSpan({ text: ev.cat.label });
+
+        if (ev.startTime) meta.createSpan({ cls: "cs-mob-meta-pill", text: `🕒 ${ev.startTime}` });
+        if (ev.spanDays > 1) {
+          meta.createSpan({ cls: "cs-mob-meta-pill", text: `↔ ${ev.start.slice(5)} → ${ev.endIncl.slice(5)}` });
+        }
+        if (ev.repeat && !ev.cat.isBirthday) meta.createSpan({ cls: "cs-mob-meta-pill", text: "↻" });
+        if (ev.priority >= 5) meta.createSpan({ cls: "cs-mob-meta-pill is-p-high", text: `⚑ ${t.prioHigh}` });
+        else if (ev.priority >= 3) meta.createSpan({ cls: "cs-mob-meta-pill is-p-med", text: `⚑ ${t.prioMed}` });
+        else if (ev.priority >= 1) meta.createSpan({ cls: "cs-mob-meta-pill is-p-low", text: `⚑ ${t.prioLow}` });
+
+        const actBtn = card.createEl("button", { cls: "cs-mob-card-more", text: "⋯" });
+        actBtn.onclick = (e) => {
+          e.stopPropagation();
+          this.showTaskContextMenu(ev, e);
+        };
+
+        card.onclick = () => {
+          this.selectedPath = ev.path;
+          this.render();
+        };
+      }
+    }
+    list.scrollTop = prevAgendaScroll;
   }
 
   async openMonthlyJournal(ym) {
@@ -2440,9 +2895,21 @@ class ChronoStreamView extends ItemView {
     if (!host?.createDiv) return;
     const t = this.plugin.t();
     const pomoMins = this.plugin.settings.pomodoroMinutes || 25;
+    const isMob = this.isMobileLayout();
 
-    const menu = host.createDiv({ cls: "cs-ctx-portal" });
-    this._ctxPortalEl = menu;
+    let menu;
+    if (isMob) {
+      const sheetBackdrop = host.createDiv({ cls: "cs-ctx-portal cs-sheet-backdrop" });
+      sheetBackdrop.onmousedown = (evt) => { if (evt.target === sheetBackdrop) this.closeContextMenu(); };
+      this._ctxPortalEl = sheetBackdrop;
+      menu = sheetBackdrop.createDiv({ cls: "cs-mobile-sheet" });
+      const shHead = menu.createDiv({ cls: "cs-sheet-head" });
+      shHead.createSpan({ cls: "cs-sheet-title", text: ev.title });
+      shHead.createEl("button", { cls: "cs-icon-btn", text: "✕" }).onclick = () => this.closeContextMenu();
+    } else {
+      menu = host.createDiv({ cls: "cs-ctx-portal" });
+      this._ctxPortalEl = menu;
+    }
 
     const run = (fn) => async (evt) => {
       evt?.stopPropagation?.();
@@ -2571,7 +3038,9 @@ class ChronoStreamView extends ItemView {
       addRow("🗑", t.deleteBday, () => this.showActionDialog("delete", ev), { danger: true });
     }
 
-    this._positionPortalMenu(menu, e.clientX || 200, e.clientY || 200, 226, isBdayRrule ? 92 : 340);
+    if (!isMob) {
+      this._positionPortalMenu(menu, e.clientX || 200, e.clientY || 200, 226, isBdayRrule ? 92 : 340);
+    }
   }
 
   /* ========================== Clean Decision & Confirm Modal ========================== */
