@@ -1,7 +1,7 @@
 {
   "id": "chronostream",
   "name": "ChronoStream",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "minAppVersion": "1.5.0",
   "description": "Continuous-scroll calendar for Markdown tasks with multi-day bars, drag-to-resize, recurring skip and abandon, right-click actions, backlog scheduling, Pomodoro timer, and lunar recurrence.",
   "author": "HolaOrca",
