@@ -1355,13 +1355,16 @@ class ChronoStreamView extends ItemView {
         const eStr = fm.endDate ? String(fm.endDate).slice(0, 10) : "";
         const title = String(fm.title || file.basename);
         const isRest = !title.includes("班") && fm.holidayType !== "work";
-        const shortName = title.replace(/（[休班]）|\(work\)|\(off\)/gi, "").trim().slice(0, 6);
+        const isZh = this.plugin.getLang() === "zh";
+        const shortName = title.replace(/（[休班]）|\(work\)|\(off\)/gi, "").trim().slice(0, isZh ? 3 : 6);
+        const firstTag = isZh ? (isRest ? `${shortName} 休` : "班") : shortName;
+        const contTag = isZh ? (isRest ? "休" : "班") : (isRest ? "Off" : "Work");
         if (dStr) {
           const endIncl = eStr && eStr > dStr ? addDays(eStr, -1) : dStr;
           let cur = dStr < rangeStart ? rangeStart : dStr;
           const lim = endIncl > rangeEnd ? rangeEnd : endIncl;
           while (cur <= lim) {
-            holidays.set(cur, { text: cur === dStr ? shortName : (isRest ? "Off" : "Work"), isRest });
+            holidays.set(cur, { text: cur === dStr ? firstTag : contTag, isRest });
             cur = addDays(cur, 1);
           }
         }
@@ -3802,8 +3805,57 @@ class ChronoStreamPlugin extends Plugin {
     );
 
     this.app.workspace.onLayoutReady(() => {
+      if (this.settings.enableMonthlyJournal) {
+        syncDateToMinimalJournal(this, todayIso(), true).catch(() => {});
+      }
       refreshViews();
+      if (Number(this.settings.birthdayReminderDays || 0) > 0) {
+        this.notifyTodayTomorrowBirthdays();
+      }
     });
+  }
+
+  notifyTodayTomorrowBirthdays() {
+    const today = todayIso();
+    const tomorrow = addDays(today, 1);
+    const ySet = new Set([Number(today.slice(0, 4)), Number(tomorrow.slice(0, 4))]);
+    const bdayFolders = this.getResolvedCategories().filter((c) => c.isBirthday).map((c) => c.fullFolder);
+    const t = this.t();
+    const urgent = [];
+    for (const file of this.app.vault.getMarkdownFiles()) {
+      if (!bdayFolders.some((bf) => file.path.startsWith(`${bf}/`))) continue;
+      const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+      if (!fm) continue;
+      const title = String(fm.title || file.basename).replace(/^🎂\s*/, "");
+      if (fm.type === "rrule") {
+        const rrUp = String(fm.rrule || "").toUpperCase();
+        if (rrUp.startsWith("LUNAR:") && rrUp.includes("FREQ=YEARLY")) {
+          const lp = parseLunarRule(rrUp);
+          if (lp && lp.lm && lp.ld) {
+            const curY = Number(today.slice(0, 4));
+            for (let ly = curY - 1; ly <= curY + 1; ly++) {
+              const occ = lunarToSolar(ly, lp.lm, lp.ld, false);
+              if (occ === today) urgent.push(`${t.bdayToday} ${title}`);
+              else if (occ === tomorrow) urgent.push(`${t.bdayTomorrow}: ${title}`);
+            }
+          }
+        } else if (rrUp.includes("FREQ=YEARLY")) {
+          const sd = fm.startDate ? String(fm.startDate).slice(0, 10) : "";
+          if (sd.length === 10) {
+            for (const yr of ySet) {
+              const occ = `${yr}-${sd.slice(5)}`;
+              if (occ === today) urgent.push(`${t.bdayToday} ${title}`);
+              else if (occ === tomorrow) urgent.push(`${t.bdayTomorrow}: ${title}`);
+            }
+          }
+        }
+      } else if (fm.date) {
+        const dStr = String(fm.date).slice(0, 10);
+        if (dStr === today) urgent.push(`${t.bdayToday} ${title}`);
+        else if (dStr === tomorrow) urgent.push(`${t.bdayTomorrow}: ${title}`);
+      }
+    }
+    if (urgent.length > 0) new Notice(`🎂 ${t.bdayBannerPrefix}\n${urgent.join("\n")}`, 12000);
   }
 
   onunload() {
