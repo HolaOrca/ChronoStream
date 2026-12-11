@@ -846,6 +846,7 @@ function eventBelongsToJournalDate(fm, isoDate, lang) {
   if (isAbandonedVal(fm)) return null;
   const dStr = fm.date ? String(fm.date).slice(0, 10) : "";
   const eStr = fm.endDate ? String(fm.endDate).slice(0, 10) : "";
+  const pEnd = fm.plannedEndDate ? String(fm.plannedEndDate).slice(0, 10) : "";
   const done = isCompletedVal(fm.completed);
   const compDate =
     typeof fm.completed === "string" && /^\d{4}-\d{2}-\d{2}/.test(fm.completed)
@@ -853,7 +854,7 @@ function eventBelongsToJournalDate(fm, isoDate, lang) {
       : "";
 
   const doneSuffix = lang === "zh" ? "（已完成）" : " (done)";
-  if (eStr && eStr > dStr) {
+  if ((eStr && eStr > dStr) || pEnd) {
     if (done && compDate === isoDate) return { done: true, suffix: doneSuffix };
     if (!done && dStr === isoDate) return { done: false, suffix: "" };
     return null;
@@ -3504,17 +3505,58 @@ class ChronoStreamView extends ItemView {
     this.scheduleRender(60);
   }
 
-  async toggleEventComplete(ev) {
-    const newVal = ev.done ? false : todayIso();
+  async toggleEventComplete(ev, explicitDoneDate = null) {
+    const doneDate =
+      explicitDoneDate && /^\d{4}-\d{2}-\d{2}$/.test(explicitDoneDate) ? explicitDoneDate : todayIso();
+    const newVal = ev.done ? false : doneDate;
+    const prevComp =
+      typeof ev.fm?.completed === "string" && /^\d{4}-\d{2}-\d{2}/.test(ev.fm.completed)
+        ? ev.fm.completed.slice(0, 10)
+        : "";
+    const syncedDates = new Set([ev.start]);
+    if (prevComp) syncedDates.add(prevComp);
+    if (newVal) syncedDates.add(newVal);
+
     await this.app.fileManager.processFrontMatter(ev.file, (fm) => {
+      const curStart = fm.date ? String(fm.date).slice(0, 10) : ev.start;
+      const curEndRaw = fm.endDate ? String(fm.endDate).slice(0, 10) : "";
+      const isLongTask = Boolean(curEndRaw && curEndRaw > curStart && diffDays(curStart, curEndRaw) > 1);
+
       fm.completed = newVal;
       delete fm.abandoned;
+
+      if (newVal) {
+        if (isLongTask) {
+          if (!fm.plannedEndDate) fm.plannedEndDate = curEndRaw;
+          if (doneDate < curStart) {
+            if (!fm.plannedDate) fm.plannedDate = curStart;
+            fm.date = doneDate;
+            delete fm.endDate;
+          } else if (doneDate === curStart) {
+            delete fm.endDate;
+          } else {
+            fm.endDate = addDays(doneDate, 1);
+          }
+        }
+      } else {
+        if (fm.plannedDate) {
+          fm.date = String(fm.plannedDate).slice(0, 10);
+          syncedDates.add(fm.date);
+          delete fm.plannedDate;
+        }
+        if (fm.plannedEndDate) {
+          fm.endDate = String(fm.plannedEndDate).slice(0, 10);
+          delete fm.plannedEndDate;
+        }
+      }
     });
+
     if (newVal) {
       await spawnNextRecurringCard(this.plugin, ev.file, { ...ev.fm, completed: newVal }, false);
-      this.plugin.scheduleJournalSync(newVal);
     }
-    this.plugin.scheduleJournalSync(ev.start);
+    for (const d of syncedDates) {
+      if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) this.plugin.scheduleJournalSync(d);
+    }
     this.scheduleRender(80);
   }
 
@@ -3573,7 +3615,9 @@ class ChronoStreamView extends ItemView {
     const clean = raw
       .replace(/^completed:.*$/m, "completed: false")
       .replace(/^abandoned:.*\r?\n/m, "")
-      .replace(/^nextSpawned:.*\r?\n/m, "");
+      .replace(/^nextSpawned:.*\r?\n/m, "")
+      .replace(/^plannedDate:.*\r?\n/m, "")
+      .replace(/^plannedEndDate:.*\r?\n/m, "");
     await this.app.vault.create(newPath, clean);
     new Notice(this.plugin.t().duplicatedNotice(ev.title));
     this.scheduleRender(60);
@@ -3592,6 +3636,8 @@ class ChronoStreamView extends ItemView {
     await this.app.fileManager.processFrontMatter(file, (f) => {
       f.date = targetIso;
       if (oldEnd && oldEnd > oldStart) f.endDate = addDays(oldEnd, delta);
+      delete f.plannedDate;
+      delete f.plannedEndDate;
     });
     this.plugin.scheduleJournalSync(oldStart);
     this.plugin.scheduleJournalSync(targetIso);
@@ -3602,6 +3648,7 @@ class ChronoStreamView extends ItemView {
     await this.app.fileManager.processFrontMatter(ev.file, (f) => {
       if (newEndInclIso > ev.start) f.endDate = addDays(newEndInclIso, 1);
       else delete f.endDate;
+      delete f.plannedEndDate;
     });
     this.plugin.scheduleJournalSync(ev.start);
     this.scheduleRender(60);
@@ -3641,7 +3688,13 @@ class ChronoStreamView extends ItemView {
       : abandoned
       ? `⊘ ${t.statusAbandoned}`
       : done
-      ? `✓ ${t.statusDone}${typeof fm.completed === "string" ? ` · ${fm.completed.slice(5)}` : ""}`
+      ? `✓ ${t.statusDone}${typeof fm.completed === "string" ? ` · ${fm.completed.slice(5)}` : ""}${
+          fm.plannedEndDate
+            ? (lang === "zh"
+                ? `（原计划至 ${addDays(String(fm.plannedEndDate).slice(0, 10), -1).slice(5)}）`
+                : ` (planned ${addDays(String(fm.plannedEndDate).slice(0, 10), -1).slice(5)})`)
+            : ""
+        }`
       : hasRepeat
       ? `↻ ${t.statusRecurring}`
       : `○ ${t.statusActive}`;
@@ -3779,6 +3832,8 @@ class ChronoStreamView extends ItemView {
         await this.app.fileManager.processFrontMatter(file, (f) => {
           f.date = sVal;
           if (eVal > sVal) f.endDate = addDays(eVal, 1); else delete f.endDate;
+          delete f.plannedDate;
+          delete f.plannedEndDate;
         });
         this.plugin.scheduleJournalSync(curStart); this.plugin.scheduleJournalSync(sVal); this.scheduleRender(80);
       };
