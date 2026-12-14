@@ -1877,6 +1877,12 @@ body .cs-dialog-portal {
   flex-shrink: 0;
 }
 
+.cs-choice-badge.is-accent {
+  background: var(--cs-accent-soft);
+  border: 1px solid var(--cs-accent);
+  color: var(--cs-accent-text);
+}
+
 .cs-choice-badge.is-warn {
   background: rgba(245, 158, 11, 0.14);
   border: 1px solid rgba(245, 158, 11, 0.35);
@@ -1969,6 +1975,7 @@ body .cs-dialog-portal .cs-choice-opt.is-danger:hover {
   color: var(--cs-text-strong);
 }
 
+.cs-choice-opt.is-accent .cs-choice-opt-title { color: var(--cs-accent-text); }
 .cs-choice-opt.is-warn .cs-choice-opt-title { color: #d97706; }
 .theme-dark .cs-choice-opt.is-warn .cs-choice-opt-title { color: #fcd34d; }
 .cs-choice-opt.is-danger .cs-choice-opt-title { color: #dc2626; }

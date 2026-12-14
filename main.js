@@ -150,6 +150,19 @@ const STRINGS = {
     delSeriesDesc: "Move to trash and stop all future repeats",
     dialogAbandonRec: "Abandon recurring task",
     dialogDeleteRec: "Delete recurring task",
+    dialogRescheduleRec: "Move recurring task",
+    dialogResizeRec: "Resize recurring task",
+    moveOnceTitle: "Move this cycle only",
+    moveOnceDesc: (dest, next) =>
+      next ? `Move to ${dest}; next cycle stays on ${next}` : `Move to ${dest}; keep original repeat schedule`,
+    moveSeriesTitle: "Update entire recurring schedule",
+    moveSeriesDesc: (dest, next) =>
+      next ? `Move to ${dest} and shift future cycles (next: ${next})` : `Move to ${dest} and update future repeat schedule`,
+    resizeOnceTitle: "Resize this cycle only",
+    resizeOnceDesc: (endIso, next) =>
+      next ? `End on ${endIso}; next cycle (${next}) keeps original duration` : `End on ${endIso}; future cycles keep original duration`,
+    resizeSeriesTitle: "Apply duration to future cycles",
+    resizeSeriesDesc: (endIso) => `End on ${endIso}; future cycles will also use this duration`,
     dialogDeleteBday: "Delete birthday reminder",
     dialogDeleteSingle: "Delete task",
     dialogDeleteMsg: "This note will be moved to trash according to your Obsidian deletion preferences.",
@@ -203,6 +216,12 @@ const STRINGS = {
     abandonedNotice: (t) => `Abandoned: ${t}`,
     deletedOnceNotice: (t) => `Deleted occurrence & kept next: ${t}`,
     deletedNotice: (t) => `Moved to trash: ${t}`,
+    movedOnceNotice: (dest, next) =>
+      next ? `Moved this cycle to ${dest} (next cycle kept on ${next})` : `Moved this cycle to ${dest}`,
+    movedSeriesNotice: (dest) => `Updated recurring schedule to ${dest}`,
+    resizedOnceNotice: (endIso, next) =>
+      next ? `Resized this cycle to ${endIso} (next on ${next} kept original span)` : `Resized this cycle to ${endIso}`,
+    resizedSeriesNotice: (endIso) => `Updated recurring duration (ends ${endIso})`,
     duplicatedNotice: (t) => `Duplicated: ${t}`,
     pomoStarted: (m, t) => `Focus started (${m} min): ${t}`,
     pomoFinished: (m, t) => `Focus complete (${m} min): ${t}`,
@@ -352,6 +371,19 @@ const STRINGS = {
     delSeriesDesc: "彻底移入回收站并终止重复",
     dialogAbandonRec: "放弃周期任务",
     dialogDeleteRec: "删除周期任务",
+    dialogRescheduleRec: "挪动周期性任务",
+    dialogResizeRec: "调整周期性任务跨度",
+    moveOnceTitle: "仅挪动本周期",
+    moveOnceDesc: (dest, next) =>
+      next ? `本周期改至 ${dest}，下一期（${next}）仍按原规律生成` : `本周期改至 ${dest}，后续周期按原规律不变`,
+    moveSeriesTitle: "修改整个周期规律",
+    moveSeriesDesc: (dest, next) =>
+      next ? `改至 ${dest}，后续同步按新规律重复（下一期 ${next}）` : `改至 ${dest}，后续周期同步按新日期规律重复`,
+    resizeOnceTitle: "仅调整本周期",
+    resizeOnceDesc: (endIso, next) =>
+      next ? `本周期结束日改为 ${endIso}，下一期（${next}）保持原跨度` : `本周期结束日改为 ${endIso}，后续周期保持原跨度`,
+    resizeSeriesTitle: "同步调整后续周期",
+    resizeSeriesDesc: (endIso) => `结束日改为 ${endIso}，后续周期同步沿用新跨度`,
     dialogDeleteBday: "删除生日提醒",
     dialogDeleteSingle: "确认删除任务",
     dialogDeleteMsg: "该笔记将按你的 Obsidian 设置移入回收站，不再显示于日历中。",
@@ -405,6 +437,12 @@ const STRINGS = {
     abandonedNotice: (t) => `已放弃任务：${t}`,
     deletedOnceNotice: (t) => `已删本期并保留下期：${t}`,
     deletedNotice: (t) => `已移入回收站：${t}`,
+    movedOnceNotice: (dest, next) =>
+      next ? `已仅挪动本周期至 ${dest}（下一期 ${next} 保持原规律）` : `已仅挪动本周期至 ${dest}`,
+    movedSeriesNotice: (dest) => `已修改整个周期规律至 ${dest}`,
+    resizedOnceNotice: (endIso, next) =>
+      next ? `已仅调整本周期至 ${endIso}（下一期 ${next} 保持原跨度）` : `已仅调整本周期至 ${endIso}`,
+    resizedSeriesNotice: (endIso) => `已同步调整后续周期跨度（结束日 ${endIso}）`,
     duplicatedNotice: (t) => `已复制：${t}`,
     pomoStarted: (m, t) => `已开始专注 ${m} 分钟：${t}`,
     pomoFinished: (m, t) => `专注完成（${m} 分钟）：${t}`,
@@ -701,6 +739,67 @@ function computeNextRepeatDate(isoDate, repeatStr) {
   return null;
 }
 
+function isActiveRecurringFm(fm) {
+  if (!fm || fm.type === "rrule" || !fm.repeat) return false;
+  if (isAbandonedVal(fm) || isCompletedVal(fm.completed)) return false;
+  return true;
+}
+
+function shiftRepeatRuleForNewDate(repeatStr, oldIso, newIso) {
+  if (!repeatStr || !newIso || oldIso === newIso) return repeatStr;
+  const raw = String(repeatStr).trim();
+  const ru = raw.toUpperCase();
+  const intMatch = ru.match(/INTERVAL=(\d+)/);
+  const intPart = intMatch ? `;INTERVAL=${intMatch[1]}` : "";
+
+  if (ru.startsWith("LUNAR:")) {
+    const newL = solarToLunar(newIso);
+    if (!newL) return raw;
+    if (ru.includes("FREQ=MONTHLY")) {
+      return `LUNAR:FREQ=MONTHLY${intPart};BYMONTHDAY=${newL.ld}`;
+    }
+    return `LUNAR:FREQ=YEARLY${intPart};BYMONTH=${newL.lm};BYMONTHDAY=${newL.ld}`;
+  }
+
+  if (ru.includes("FREQ=WEEKLY")) {
+    const byDay = raw.match(/BYDAY=([A-Za-z,]+)/i);
+    if (byDay) {
+      const oldDow = oldIso ? DOW_CODES.find((d) => d.js === parseIso(oldIso).getDay())?.code : null;
+      const newDow = DOW_CODES.find((d) => d.js === parseIso(newIso).getDay())?.code;
+      const codes = byDay[1].toUpperCase().split(",").filter(Boolean);
+      if (newDow && codes.length > 0) {
+        let updated = codes;
+        if (codes.length === 1) {
+          updated = [newDow];
+        } else if (oldDow && oldDow !== newDow && codes.includes(oldDow) && !codes.includes(newDow)) {
+          updated = codes.map((c) => (c === oldDow ? newDow : c));
+        }
+        return raw.replace(/BYDAY=[A-Za-z,]+/i, `BYDAY=${updated.join(",")}`);
+      }
+    }
+    return raw;
+  }
+
+  if (ru.includes("FREQ=MONTHLY")) {
+    const newDay = Number(newIso.slice(8));
+    if (/BYMONTHDAY=\d+/i.test(raw)) {
+      return raw.replace(/BYMONTHDAY=\d+/i, `BYMONTHDAY=${newDay}`);
+    }
+    return raw;
+  }
+
+  if (ru.includes("FREQ=YEARLY")) {
+    let out = raw;
+    const newMonth = Number(newIso.slice(5, 7));
+    const newDay = Number(newIso.slice(8));
+    if (/BYMONTH=\d+/i.test(out)) out = out.replace(/BYMONTH=\d+/i, `BYMONTH=${newMonth}`);
+    if (/BYMONTHDAY=\d+/i.test(out)) out = out.replace(/BYMONTHDAY=\d+/i, `BYMONTHDAY=${newDay}`);
+    return out;
+  }
+
+  return raw;
+}
+
 /* ========================== Bilingual Natural-Language Parser ========================== */
 
 function parseNaturalInput(rawTitle, baseIso, categories) {
@@ -972,7 +1071,7 @@ async function syncDateToMinimalJournal(plugin, isoDate, createIfEmpty = false) 
   });
 }
 
-async function spawnNextRecurringCard(plugin, file, fm, force = false) {
+async function spawnNextRecurringCard(plugin, file, fm, force = false, silent = false) {
   if (!fm || !fm.repeat) return null;
   if (!force && fm.nextSpawned) return null;
   if (!fm.date) return null;
@@ -990,8 +1089,16 @@ async function spawnNextRecurringCard(plugin, file, fm, force = false) {
 
   const title = fm.title ? String(fm.title) : file.basename;
   const folder = file.parent?.path || plugin.getResolvedCategories()[0].fullFolder;
-  const nextPath = normalizePath(`${folder}/${nextDate} ${safeFileName(title)}.md`);
-  if (app.vault.getAbstractFileByPath(nextPath)) return null;
+  let nextPath = normalizePath(`${folder}/${nextDate} ${safeFileName(title)}.md`);
+  const existing = app.vault.getAbstractFileByPath(nextPath);
+  if (existing) {
+    if (existing.path !== file.path) return null;
+    let n = 2;
+    while (app.vault.getAbstractFileByPath(nextPath)) {
+      nextPath = normalizePath(`${folder}/${nextDate} ${safeFileName(title)}_${n}.md`);
+      n++;
+    }
+  }
 
   const rawBody = stripFrontmatter(await app.vault.cachedRead(file)).trim();
   const resetBody = rawBody.replace(/^(\s*-\s+)\[x\]/gim, "$1[ ]");
@@ -1018,7 +1125,7 @@ async function spawnNextRecurringCard(plugin, file, fm, force = false) {
   if (resetBody) lines.push(resetBody, "");
 
   const created = await app.vault.create(nextPath, lines.join("\n"));
-  new Notice(plugin.t().nextCycleNotice(nextDate, title));
+  if (!silent) new Notice(plugin.t().nextCycleNotice(nextDate, title));
   return created;
 }
 
@@ -2783,6 +2890,23 @@ class ChronoStreamView extends ItemView {
           e.dataTransfer?.setData("text/plain", ev.path);
         };
         bar.ondragend = () => { this.draggingPayload = null; };
+        bar.ondragover = (e) => {
+          if (!this.draggingPayload) return;
+          e.preventDefault();
+        };
+        bar.ondrop = async (e) => {
+          if (!this.draggingPayload) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const payload = this.draggingPayload;
+          this.draggingPayload = null;
+          const rect = weekEl.getBoundingClientRect();
+          const colIdx = rect.width > 0 ? Math.min(6, Math.max(0, Math.floor(((e.clientX - rect.left) / rect.width) * 7))) : colStart;
+          const targetIso = weekDays[colIdx] || weekDays[colStart];
+          if (!targetIso) return;
+          if (payload.kind === "event") await this.moveEventToDate(payload.path, targetIso);
+          else if (payload.kind === "backlog") await this.scheduleBacklogItemToDate(payload, targetIso);
+        };
 
         if (ev.abandoned) {
           bar.createSpan({ cls: "cs-abandon-icon", text: "⊘" });
@@ -2846,11 +2970,14 @@ class ChronoStreamView extends ItemView {
     }
   }
 
-  closeActionDialog() {
+  closeActionDialog(triggerCancel = true) {
     if (this._dialogPortalEl) {
       this._dialogPortalEl.remove?.();
       this._dialogPortalEl = null;
     }
+    const cb = this._dialogOnCancel;
+    this._dialogOnCancel = null;
+    if (triggerCancel && typeof cb === "function") cb();
   }
 
   _positionPortalMenu(menu, x, y, estW = 226, estH = 310) {
@@ -3079,7 +3206,7 @@ class ChronoStreamView extends ItemView {
     headTxt.createDiv({ cls: "cs-choice-title", text: titleStr });
     headTxt.createDiv({ cls: "cs-choice-sub", text: `${ev.title}${ev.start ? ` · ${ev.start}` : ""}` });
 
-    const runClose = (fn) => async () => { this.closeActionDialog(); await fn(); };
+    const runClose = (fn) => async () => { this.closeActionDialog(false); await fn(); };
 
     if (isActiveRecurring) {
       const optList = card.createDiv({ cls: "cs-choice-list" });
@@ -3114,6 +3241,85 @@ class ChronoStreamView extends ItemView {
         this.deleteEvent(ev, "all")
       );
     }
+  }
+
+  showRescheduleDialog({ file, fm, title, oldStart, oldEndIncl, newStart, newEndExcl, newEndIncl, isResizeOnly, onCancel }) {
+    this.closeContextMenu();
+    this.closeActionDialog();
+    const host = this.getDoc().body || this.containerEl;
+    if (!host?.createDiv) return;
+    const t = this.plugin.t();
+
+    this._dialogOnCancel = typeof onCancel === "function" ? onCancel : null;
+
+    const origNext = computeNextRepeatDate(oldStart, fm.repeat);
+    const shiftedRepeat = isResizeOnly ? String(fm.repeat) : shiftRepeatRuleForNewDate(fm.repeat, oldStart, newStart);
+    const seriesNext = computeNextRepeatDate(newStart, shiftedRepeat);
+
+    const backdrop = host.createDiv({ cls: "cs-dialog-portal" });
+    this._dialogPortalEl = backdrop;
+    backdrop.onmousedown = (e) => {
+      if (e.target === backdrop) this.closeActionDialog(true);
+    };
+
+    const card = backdrop.createDiv({ cls: "cs-choice-card" });
+
+    const head = card.createDiv({ cls: "cs-choice-head" });
+    head.createDiv({ cls: "cs-choice-badge is-accent", text: isResizeOnly ? "↔" : "📅" });
+    const headTxt = head.createDiv({ cls: "cs-choice-head-txt" });
+    headTxt.createDiv({ cls: "cs-choice-title", text: isResizeOnly ? t.dialogResizeRec : t.dialogRescheduleRec });
+    const rangeLabel = isResizeOnly ? `${oldEndIncl} → ${newEndIncl}` : `${oldStart} → ${newStart}`;
+    headTxt.createDiv({ cls: "cs-choice-sub", text: `${title} · ${rangeLabel}` });
+
+    const runClose = (fn) => async () => { this.closeActionDialog(false); await fn(); };
+
+    const optList = card.createDiv({ cls: "cs-choice-list" });
+    const opts = isResizeOnly
+      ? [
+          {
+            ico: "📌",
+            title: t.resizeOnceTitle,
+            desc: t.resizeOnceDesc(newEndIncl, origNext),
+            tone: "is-accent",
+            fn: () => this.commitRecurringDateChange(file, fm, oldStart, newStart, newEndExcl, newEndIncl, "this_only", true),
+          },
+          {
+            ico: "↻",
+            title: t.resizeSeriesTitle,
+            desc: t.resizeSeriesDesc(newEndIncl),
+            tone: "",
+            fn: () => this.commitRecurringDateChange(file, fm, oldStart, newStart, newEndExcl, newEndIncl, "series", true),
+          },
+        ]
+      : [
+          {
+            ico: "📌",
+            title: t.moveOnceTitle,
+            desc: t.moveOnceDesc(newStart, origNext),
+            tone: "is-accent",
+            fn: () => this.commitRecurringDateChange(file, fm, oldStart, newStart, newEndExcl, newEndIncl, "this_only", false),
+          },
+          {
+            ico: "↻",
+            title: t.moveSeriesTitle,
+            desc: t.moveSeriesDesc(newStart, seriesNext),
+            tone: "",
+            fn: () => this.commitRecurringDateChange(file, fm, oldStart, newStart, newEndExcl, newEndIncl, "series", false),
+          },
+        ];
+
+    for (const opt of opts) {
+      const btn = optList.createEl("button", { cls: `cs-choice-opt ${opt.tone}` });
+      btn.createSpan({ cls: "cs-choice-opt-ico", text: opt.ico });
+      const bodyTxt = btn.createDiv({ cls: "cs-choice-opt-txt" });
+      bodyTxt.createDiv({ cls: "cs-choice-opt-title", text: opt.title });
+      bodyTxt.createDiv({ cls: "cs-choice-opt-desc", text: opt.desc });
+      btn.createSpan({ cls: "cs-choice-opt-arrow", text: "›" });
+      btn.onclick = runClose(opt.fn);
+    }
+
+    const foot = card.createDiv({ cls: "cs-choice-foot" });
+    foot.createEl("button", { cls: "cs-btn", text: t.cancel }).onclick = () => this.closeActionDialog(true);
   }
 
   /* ========================== Quick-Add Modal ========================== */
@@ -3539,6 +3745,7 @@ class ChronoStreamView extends ItemView {
           }
         }
       } else {
+        delete fm.nextSpawned;
         if (fm.plannedDate) {
           fm.date = String(fm.plannedDate).slice(0, 10);
           syncedDates.add(fm.date);
@@ -3623,6 +3830,90 @@ class ChronoStreamView extends ItemView {
     this.scheduleRender(60);
   }
 
+  async commitRecurringDateChange(file, fmSnapshot, oldStart, newStart, newEndExcl, newEndIncl, mode, isResizeOnly) {
+    const t = this.plugin.t();
+    if (mode === "this_only") {
+      const origNext = computeNextRepeatDate(oldStart, fmSnapshot.repeat);
+      await spawnNextRecurringCard(this.plugin, file, fmSnapshot, true, true);
+      await this.app.fileManager.processFrontMatter(file, (f) => {
+        f.date = newStart;
+        if (newEndExcl && newEndExcl > newStart) f.endDate = newEndExcl;
+        else delete f.endDate;
+        delete f.repeat;
+        delete f.plannedDate;
+        delete f.plannedEndDate;
+        f.nextSpawned = true;
+      });
+      new Notice(isResizeOnly ? t.resizedOnceNotice(newEndIncl, origNext) : t.movedOnceNotice(newStart, origNext));
+    } else {
+      const shiftedRepeat = isResizeOnly
+        ? String(fmSnapshot.repeat || "")
+        : shiftRepeatRuleForNewDate(fmSnapshot.repeat, oldStart, newStart);
+      await this.app.fileManager.processFrontMatter(file, (f) => {
+        f.date = newStart;
+        if (newEndExcl && newEndExcl > newStart) f.endDate = newEndExcl;
+        else delete f.endDate;
+        if (shiftedRepeat) f.repeat = shiftedRepeat;
+        delete f.nextSpawned;
+        delete f.plannedDate;
+        delete f.plannedEndDate;
+      });
+      new Notice(isResizeOnly ? t.resizedSeriesNotice(newEndIncl) : t.movedSeriesNotice(newStart));
+    }
+    this.plugin.scheduleJournalSync(oldStart);
+    if (newStart !== oldStart) this.plugin.scheduleJournalSync(newStart);
+    this.scheduleRender(80);
+  }
+
+  async applyEventDateChange(file, newStart, newEndExcl, onCancel = null) {
+    if (!(file instanceof TFile)) return;
+    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+    if (!fm || !fm.date) return;
+    const oldStart = String(fm.date).slice(0, 10);
+    const oldEndRaw = fm.endDate ? String(fm.endDate).slice(0, 10) : "";
+    const oldEndExcl = oldEndRaw && oldEndRaw > oldStart ? oldEndRaw : "";
+    const oldEndIncl = oldEndExcl ? addDays(oldEndExcl, -1) : oldStart;
+    const normNewEndExcl = newEndExcl && newEndExcl > newStart ? newEndExcl : "";
+    const newEndIncl = normNewEndExcl ? addDays(normNewEndExcl, -1) : newStart;
+
+    if (newStart === oldStart && normNewEndExcl === oldEndExcl) {
+      this.scheduleRender(40);
+      return;
+    }
+
+    if (isActiveRecurringFm(fm)) {
+      const title = fm.title ? String(fm.title) : file.basename;
+      const isResizeOnly = newStart === oldStart && normNewEndExcl !== oldEndExcl;
+      this.showRescheduleDialog({
+        file,
+        fm: { ...fm },
+        title,
+        oldStart,
+        oldEndIncl,
+        newStart,
+        newEndExcl: normNewEndExcl,
+        newEndIncl,
+        isResizeOnly,
+        onCancel: () => {
+          if (typeof onCancel === "function") onCancel();
+          this.scheduleRender(40);
+        },
+      });
+      return;
+    }
+
+    await this.app.fileManager.processFrontMatter(file, (f) => {
+      f.date = newStart;
+      if (normNewEndExcl) f.endDate = normNewEndExcl;
+      else delete f.endDate;
+      delete f.plannedDate;
+      delete f.plannedEndDate;
+    });
+    this.plugin.scheduleJournalSync(oldStart);
+    if (newStart !== oldStart) this.plugin.scheduleJournalSync(newStart);
+    this.scheduleRender(80);
+  }
+
   async moveEventToDate(path, targetIso) {
     const file = this.app.vault.getAbstractFileByPath(path);
     if (!(file instanceof TFile)) return;
@@ -3632,26 +3923,13 @@ class ChronoStreamView extends ItemView {
     if (oldStart === targetIso) return;
     const delta = diffDays(oldStart, targetIso);
     const oldEnd = fm.endDate ? String(fm.endDate).slice(0, 10) : "";
-
-    await this.app.fileManager.processFrontMatter(file, (f) => {
-      f.date = targetIso;
-      if (oldEnd && oldEnd > oldStart) f.endDate = addDays(oldEnd, delta);
-      delete f.plannedDate;
-      delete f.plannedEndDate;
-    });
-    this.plugin.scheduleJournalSync(oldStart);
-    this.plugin.scheduleJournalSync(targetIso);
-    this.scheduleRender(80);
+    const newEndExcl = oldEnd && oldEnd > oldStart ? addDays(oldEnd, delta) : "";
+    await this.applyEventDateChange(file, targetIso, newEndExcl);
   }
 
   async resizeEventEnd(ev, newEndInclIso) {
-    await this.app.fileManager.processFrontMatter(ev.file, (f) => {
-      if (newEndInclIso > ev.start) f.endDate = addDays(newEndInclIso, 1);
-      else delete f.endDate;
-      delete f.plannedEndDate;
-    });
-    this.plugin.scheduleJournalSync(ev.start);
-    this.scheduleRender(60);
+    const newEndExcl = newEndInclIso > ev.start ? addDays(newEndInclIso, 1) : "";
+    await this.applyEventDateChange(ev.file, ev.start, newEndExcl);
   }
 
   /* ========================== Minimalist Inspector Drawer ========================== */
@@ -3824,20 +4102,26 @@ class ChronoStreamView extends ItemView {
       const startIn = grid.createEl("input", { cls: "cs-input", attr: { type: "date", value: curStart } });
       grid.createSpan({ text: t.fieldEnd });
       const endIn = grid.createEl("input", { cls: "cs-input", attr: { type: "date", value: curEndIncl } });
-      const saveDates = async () => {
+      const saveDates = async (changedField) => {
         const sVal = startIn.value;
         let eVal = endIn.value;
         if (!sVal) return;
-        if (!eVal || eVal < sVal) { eVal = sVal; endIn.value = sVal; }
-        await this.app.fileManager.processFrontMatter(file, (f) => {
-          f.date = sVal;
-          if (eVal > sVal) f.endDate = addDays(eVal, 1); else delete f.endDate;
-          delete f.plannedDate;
-          delete f.plannedEndDate;
+        if (changedField === "start" && sVal !== curStart) {
+          const spanDelta = diffDays(curStart, curEndIncl);
+          eVal = spanDelta > 0 ? addDays(sVal, spanDelta) : sVal;
+          endIn.value = eVal;
+        } else if (!eVal || eVal < sVal) {
+          eVal = sVal;
+          endIn.value = sVal;
+        }
+        const newEndExcl = eVal > sVal ? addDays(eVal, 1) : "";
+        await this.applyEventDateChange(file, sVal, newEndExcl, () => {
+          startIn.value = curStart;
+          endIn.value = curEndIncl;
         });
-        this.plugin.scheduleJournalSync(curStart); this.plugin.scheduleJournalSync(sVal); this.scheduleRender(80);
       };
-      startIn.onchange = saveDates; endIn.onchange = saveDates;
+      startIn.onchange = () => saveDates("start");
+      endIn.onchange = () => saveDates("end");
 
       grid.createSpan({ text: t.fieldRepeat });
       const curRep = String(fm.repeat || "");
